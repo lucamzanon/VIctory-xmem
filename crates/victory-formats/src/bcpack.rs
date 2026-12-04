@@ -1995,6 +1995,9 @@ mod x86 {
     #[cfg(test)]
     #[test]
     fn bc7_blocks_match_the_bit_writer() {
+        if !accelerated() {
+            return;
+        }
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -2035,6 +2038,9 @@ mod x86 {
     #[cfg(test)]
     #[test]
     fn anchored_indices_match_the_bit_writer() {
+        if !accelerated() {
+            return;
+        }
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -2090,6 +2096,9 @@ mod x86 {
     #[cfg(test)]
     #[test]
     fn index_residuals_match_the_scalar_loop() {
+        if !accelerated() {
+            return;
+        }
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -3630,8 +3639,8 @@ mod tests {
         let both = |t: &Tables, bc: u8, src: &[u8], blocks: usize, what: &str| {
             let size = if matches!(bc, 1 | 4) { 8 } else { 16 };
             let (mut fast, mut slow) = (vec![0u8; blocks * size], vec![0u8; blocks * size]);
-            let want = decode_with(bc, src, &mut slow, &t, false);
-            let got = decode_with(bc, src, &mut fast, &t, true);
+            let want = decode_with(bc, src, &mut slow, t, false);
+            let got = decode_with(bc, src, &mut fast, t, true);
             assert_eq!(got.is_err(), want.is_err(), "{what}");
             assert_eq!(fast, slow, "{what}");
         };
