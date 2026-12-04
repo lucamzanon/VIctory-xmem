@@ -2080,13 +2080,13 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 if whole {
                     held.copy_from_slice(title);
-                    sends.push((at - start, n));
+                    sends.push((at - start, at - start + n));
                     (up, count) = (up + n as u64, count + 1);
                 } else {
                     dword_runs(at, title, held, 0, runs);
                     for &(a, len) in runs.iter() {
                         held[a..a + len].copy_from_slice(&title[a..a + len]);
-                        sends.push((at - start + a, len));
+                        sends.push((at - start + a, at - start + a + len));
                     }
                     if runs.is_empty() {
                         same += n as u64;
@@ -3005,6 +3005,39 @@ mod views_tests {
                 assert!(copied <= len);
             }
         }
+    }
+
+    /// `Shadow::take` marks `[offset, offset + len)` (not `[offset, len)`) on
+    /// `card.dirty` for both whole-page takes and changed-dword runs past page 0.
+    #[test]
+    fn take_marks_dirty_end_offsets_after_keep_stores() {
+        const LEN: usize = 4 * PAGE;
+        let region = title(LEN);
+        let data = memory(LEN);
+        let copy = Shadow::unbacked(region as u64, data, LEN as u64);
+        copy.keep_stores();
+        // SAFETY: the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 0x11, LEN) };
+
+        let off = 2 * PAGE + 100;
+        let end = 2 * PAGE + 300;
+        copy.take(region + off, region + end, false);
+        let dirty = {
+            let mut g = copy.card.as_ref().unwrap().dirty.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        assert_eq!(dirty, vec![(off, end)]);
+
+        // Now change a single dword inside that range and take with `known = true`.
+        let dw_off = 2 * PAGE + 160;
+        // SAFETY: the test's own memory, 4-byte aligned.
+        unsafe { ((region + dw_off) as *mut u32).write_volatile(0xDEAD_BEEF) };
+        copy.take(region + off, region + end, true);
+        let dirty = {
+            let mut g = copy.card.as_ref().unwrap().dirty.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        assert_eq!(dirty, vec![(dw_off, dw_off + 4)]);
     }
 }
 
