@@ -2500,7 +2500,36 @@ mod relay_tests {
 /// The most host lists in the air before the flights are settled: their dynamic
 /// descriptor slots, upload memory and scratch chunks are held until then, and
 /// a frame's lists held all at once ran the slots out before (run 45).
-const LATE_MOST: usize = 256;
+///
+/// [`late_most`]'s default. 256, the value before, barely held one frame of
+/// 210-250 lists: the submitting thread stood at that wait 2-3 times a frame,
+/// 8-14.7 ms in all, and at 128 for 92-103 ms, as ReTerryDavis/ReVIctory
+/// measured (aefb79bf). 512 holds two frames. Their tables (12,500 a frame in
+/// the opening, up to 35,000 in the title's biggest places; some ten slots
+/// each) fit the million dynamic slots of a view heap with the room
+/// (`descriptor::host::dynamic_slots`). Where the host caps view heaps at a
+/// million there are fewer (2^18 at the least), and two frames in the air can
+/// have tables refused there: 2^18 already has one of the biggest places
+/// refused at 256.
+const LATE_MOST: usize = 512;
+
+/// The most host lists in the air ([`Flight`], its point 5): the whole
+/// number `VICTORY_LATE_WAIT_LISTS=<n>` names, at least 1; unset or anything
+/// else, [`LATE_MOST`]. Read once, the first time it is asked for.
+fn late_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| late_most_from(std::env::var("VICTORY_LATE_WAIT_LISTS").ok().as_deref()))
+}
+
+/// [`late_most`] as `value`, the variable's, names it: a whole number of
+/// lists, at least 1 (none would have every submission wait until fewer than
+/// none were in the air); anything else is [`LATE_MOST`].
+fn late_most_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(LATE_MOST)
+        .max(1)
+}
 
 struct PlacedFlight {
     number: u64,
@@ -3410,7 +3439,7 @@ fn late_threads() {
             fail(format_args!("no thread to reset the lists of submissions sent ahead: {e}"));
         }
         tracing::info!(
-            most = LATE_MOST,
+            most = late_most(),
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
@@ -3551,7 +3580,7 @@ fn late_line(frames: f64) {
         ms[WHY_READ],
         waits[WHY_RUN],
         ms[WHY_RUN],
-        LATE_MOST,
+        late_most(),
         waits[WHY_MOST],
         ms[WHY_MOST],
         waits[WHY_FENCE],
@@ -3660,7 +3689,24 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{LATE_MOST, continues, join_ranges, late_most_from, touches};
+
+    /// The cap on lists in the air is the variable's whole number of lists, at
+    /// least one, and the default for anything else.
+    #[test]
+    fn late_most_is_the_variable_or_the_default() {
+        assert_eq!(LATE_MOST, 512);
+        assert_eq!(late_most_from(Some("256")), 256);
+        assert_eq!(late_most_from(Some(" 1024\n")), 1024);
+        assert_eq!(late_most_from(Some(&usize::MAX.to_string())), usize::MAX);
+        // A cap of none would have every submission wait until fewer than
+        // none were in the air.
+        assert_eq!(late_most_from(Some("0")), 1);
+        assert_eq!(late_most_from(None), LATE_MOST);
+        for value in ["", " ", "none", "-1", "1.5", "256 lists"] {
+            assert_eq!(late_most_from(Some(value)), LATE_MOST, "{value:?}");
+        }
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -4252,6 +4298,7 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        let limit = late_most();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
@@ -4285,7 +4332,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= limit
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4293,7 +4340,7 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
