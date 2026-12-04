@@ -14,6 +14,14 @@
 //! Only textures read through descriptor tables are brought up to date
 //! (directly indexed views are not known per draw); plane 0 is uploaded
 //! (every mip and array slice), depth and stencil planes are not.
+//!
+//! The title may write into a texture's memory while it is read for an
+//! upload (a texture still streaming in): the read is torn. What tells of
+//! such a write without asking the kernel ([`Stamp`]) is looked at around
+//! every read, and a read written into is made once more ([`read_again`]).
+//! From ReTerryDavis/ReVIctory cac3d3c7, which waits there for a DirectStorage
+//! write it is told of in flight; the runtime here tells of none, so the
+//! guards and the pages' versions stand in for it.
 
 pub(crate) mod action_memory;
 pub(crate) mod ahead;
@@ -1674,6 +1682,77 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     }
 }
 
+/// Since the start: reads of textures' memory for uploads that the title
+/// wrote into while they were read, and were made again ([`read_again`]).
+static READ_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a read made again ([`read_again`]) and says how many there were,
+/// the first and then every thousandth.
+fn read_again_noted() {
+    let n = READ_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1000) {
+        tracing::info!(
+            n,
+            "reads of textures' memory the title wrote into while they were read, made again, since the start"
+        );
+    }
+}
+
+/// A texture's memory as it was before a read of it for an upload, by what
+/// tells whether the title wrote into it since without asking the kernel
+/// (an asking of the write watch walks page tables, tens of microseconds:
+/// too much for every upload): whether its blocks are all guarded and
+/// clean ([`crate::watch::guarded_clean`]: a write of the title's, of the
+/// kernel's or of the card's opens a block), and the version of its pages
+/// ([`crate::inplace::texture_stamp`]: a write the runtime tells of, as a
+/// stream's, moves it), where the memory is a view's. Neither telling: a
+/// read of it is kept as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    clean: bool,
+    version: Option<u64>,
+}
+
+impl Stamp {
+    fn before(start: usize, end: usize) -> Stamp {
+        Stamp {
+            clean: crate::watch::guarded_clean(start, end),
+            version: crate::inplace::texture_stamp(start, end).map(|(version, _)| version),
+        }
+    }
+
+    /// Whether the title wrote into `[start, end)` since `self` was taken.
+    fn written_since(self, start: usize, end: usize) -> bool {
+        self.written_since_seen(
+            crate::watch::guarded_clean(start, end),
+            crate::inplace::texture_stamp(start, end).map(|(version, _)| version),
+        )
+    }
+
+    /// [`Stamp::written_since`] by what is seen of the memory now: whether
+    /// it is all guarded and clean, and the version of its pages (`None`:
+    /// no view's pages there any more, not what was read).
+    fn written_since_seen(self, clean: bool, version: Option<u64>) -> bool {
+        (self.clean && !clean) || self.version.is_some_and(|was| version != Some(was))
+    }
+}
+
+/// Reads a texture's memory for an upload. `read` copies it, keeps what it
+/// makes of the copy, and says whether the title wrote into the memory
+/// meanwhile (by a [`Stamp`] it is given, taken before the copy); then the
+/// memory is read once more, on a stamp of its own, and that read is kept
+/// whatever is written into it (as before this guard looked: what the
+/// title writes into a texture for long is not made wait for). What the
+/// last read kept.
+fn read_again<R>(mut stamp: impl FnMut() -> Stamp, mut read: impl FnMut(Stamp) -> (R, bool)) -> R {
+    let (kept, written) = read(stamp());
+    if !written {
+        return kept;
+    }
+    read_again_noted();
+    read(stamp()).0
+}
+
 impl Staging {
     fn refresh_levels(&self, last: &mut Last, written: &[(usize, u64)], previous: u64) -> Levels {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1746,7 +1825,23 @@ impl Staging {
                     bytes += hi - lo;
                     cached = Some((lo, hi));
                 }
-                let hash = digest(&tiled[lo..hi]);
+                let mut hash = digest(&tiled[lo..hi]);
+                // Written into while it was copied: copied and hashed again.
+                let stamp = Stamp {
+                    clean: sealed,
+                    version: Some(version),
+                };
+                if stamp.written_since(start + lo, start + hi) {
+                    read_again_noted();
+                    crate::host::copy_mapped(
+                        tiled[lo..hi].as_mut_ptr(),
+                        self.memory.wrapping_add(lo),
+                        hi - lo,
+                        false,
+                    );
+                    bytes += hi - lo;
+                    hash = digest(&tiled[lo..hi]);
+                }
                 if level.hash != Some(hash) {
                     if same {
                         level.blind = true;
@@ -1848,6 +1943,24 @@ impl Staging {
         read
     }
 
+    /// The texture's memory read as [`with_title`] reads it and given to
+    /// `keep`, for an upload: read once more if the title wrote into it
+    /// while it was read ([`read_again`]), and what `keep` made of the last
+    /// copy stands (every `keep` here makes its upload anew: a detiling, a
+    /// hash). What `keep` kept of the last read.
+    fn read_kept<R>(&self, keep: impl FnMut(&[u8]) -> R) -> R {
+        let start = self.memory as usize;
+        let end = start.saturating_add(self.read);
+        let mut keep = keep;
+        read_again(
+            || Stamp::before(start, end),
+            |stamp| {
+                let kept = with_title(self.memory, self.read, |bytes| keep(bytes));
+                (kept, stamp.written_since(start, end))
+            },
+        )
+    }
+
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
@@ -1869,11 +1982,9 @@ impl Staging {
             }
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
-            // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
-            });
+            // big pools is too slow to ask page by page. (Written into
+            // while it is read: read again.)
+            self.read_kept(|read| self.detile(read));
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1943,8 +2054,7 @@ impl Staging {
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-            let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            let changed = self.read_kept(|read| {
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1969,7 +2079,7 @@ impl Staging {
         let window = crate::um::lazy::linear(start, size);
         let scattered = window.is_none() && crate::um::lazy::there(start, size).is_some();
         if scattered || crate::um::touches_card(start, size) {
-            return with_title(self.memory, size, |tiled| {
+            return self.read_kept(|tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1993,7 +2103,15 @@ impl Staging {
                 size,
             )
         };
-        let hash = digest(tiled);
+        // (Read in place: the digest is of the memory itself, which the
+        // title may write into meanwhile; written into while it was read:
+        // hashed again.)
+        let stamp = Stamp::before(start, start.saturating_add(size));
+        let mut hash = digest(tiled);
+        if stamp.written_since(start, start.saturating_add(size)) {
+            read_again_noted();
+            hash = digest(tiled);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -2697,6 +2815,117 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod read_again_tests {
+    use super::{Stamp, read_again};
+
+    /// What tells of a write since a read began: a block guarded and clean
+    /// before and no longer (a write opened it), or the pages' versions moved
+    /// or gone; nothing tells where the blocks were not all guarded and
+    /// clean before, or where no view's pages were.
+    #[test]
+    fn a_stamp_tells_what_was_written_into_since_it_was_taken() {
+        let written = |before: Stamp, clean, version| before.written_since_seen(clean, version);
+        let guarded = Stamp {
+            clean: true,
+            version: None,
+        };
+        assert!(!written(guarded, true, None), "as it was");
+        assert!(written(guarded, false, None), "a block opened since");
+        let unguarded = Stamp {
+            clean: false,
+            version: None,
+        };
+        assert!(!written(unguarded, false, None), "nothing tells");
+        assert!(
+            !written(unguarded, true, None),
+            "guarded since: not a write"
+        );
+        let pages = Stamp {
+            clean: false,
+            version: Some(7),
+        };
+        assert!(!written(pages, false, Some(7)), "the same version");
+        assert!(written(pages, false, Some(8)), "the version moved");
+        assert!(
+            written(pages, true, None),
+            "the pages are gone: not what was read"
+        );
+        assert!(written(
+            Stamp {
+                clean: true,
+                version: Some(7)
+            },
+            true,
+            Some(8)
+        ));
+    }
+
+    /// A read the title wrote into is made once more, on a stamp of its own;
+    /// what that read kept stands, whatever is written into it too, and a
+    /// read nothing was written into is the only one.
+    #[test]
+    fn a_read_the_title_wrote_into_is_made_once_more() {
+        // Nothing written into: one read, kept.
+        let mut reads = 0;
+        let kept = read_again(
+            || Stamp {
+                clean: true,
+                version: Some(1),
+            },
+            |stamp| {
+                reads += 1;
+                assert_eq!(
+                    stamp,
+                    Stamp {
+                        clean: true,
+                        version: Some(1)
+                    }
+                );
+                (reads * 10, false)
+            },
+        );
+        assert_eq!((kept, reads), (10, 1));
+
+        // Written into the first time: read again, on a stamp taken anew.
+        let stamps = [
+            Stamp {
+                clean: true,
+                version: Some(1),
+            },
+            Stamp {
+                clean: false,
+                version: Some(2),
+            },
+        ];
+        let mut stamps = stamps.into_iter();
+        let mut seen = Vec::new();
+        let mut reads = 0;
+        let kept = read_again(
+            || stamps.next().expect("a stamp for each read"),
+            |stamp| {
+                reads += 1;
+                seen.push(stamp);
+                (reads * 10, true)
+            },
+        );
+        assert_eq!((kept, reads), (20, 2));
+        assert_eq!(
+            seen,
+            [
+                Stamp {
+                    clean: true,
+                    version: Some(1)
+                },
+                Stamp {
+                    clean: false,
+                    version: Some(2)
+                },
+            ]
+        );
     }
 }
 
