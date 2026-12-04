@@ -43,6 +43,8 @@ choices or the accepted range.
 | `VICTORY_DUALSENSE_RUMBLE` | unset | 0, 1 | `0`: leaves the motors of either Sony controller alone. The name is historical; it applies to both |
 | `VICTORY_HAPTICS_GAIN_DB` | `8` | 0, 4, 8, 12, 14 | DualSense haptics gain in dB |
 | `MUTE` | unset | 0, 1 | `1`: no sound |
+| `VICTORY_APU_ASYNC` | `1` | 0, 1 | Decode Opus audio packets on dedicated worker threads instead of the title's mixer thread; `0` decodes synchronously when queued |
+| `VICTORY_APU_THREADS` | `4` | 1 to 16 | Number of Opus audio decoder worker threads when `VICTORY_APU_ASYNC` is enabled |
 
 ### Ray tracing, memory and paging
 
