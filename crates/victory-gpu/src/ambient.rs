@@ -39,6 +39,20 @@
 //! holds the sky's light everywhere, and the dust and smoke of a room show
 //! as white specks and a pale veil. `VICTORY_AMBIENT_ALPHA` bounds that
 //! volume as the air's, right after the program that writes it.
+//!
+//! Indoors a window or a doorway shows the sky or sunlit ground, many times
+//! the light of the room's own surfaces: the cells over the window are few,
+//! and still swung what a point in the room took several times over as the
+//! camera turned. The resolve's `place` and `gather` tell interiors apart
+//! by the scene's stencil (bit 3 of the plane beside the depth: the title's
+//! view of the scene's depth at `(0, 464)`, read as `uint2` through `t1` as
+//! well as `float` through `t0`): a cell of an interior surface keeps its
+//! place as a negative number, what the interior cells hold is kept slowly
+//! (`interior_mean`), and a point on an interior surface takes its light
+//! from the interior cells, with what it sees through windows bounded
+//! ([`Stencil`]). Where the stencil marks nothing the result is what the
+//! passes without it give. From ReTerryDavis/ReVIctory cac3d3c7.
+//! `VICTORY_AMBIENT_STENCIL=0` turns it off.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -97,6 +111,18 @@ fn reflect_in() -> &'static [String] {
 fn blue_filter() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_BLUE_FILTER").is_none_or(|v| v != "0"))
+}
+
+/// Whether the resolve's `place` and `gather` tell interiors apart by the
+/// scene's stencil ([`Stencil`]; `VICTORY_AMBIENT_STENCIL`).
+fn stencil() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| stencil_from(std::env::var("VICTORY_AMBIENT_STENCIL").ok().as_deref()))
+}
+
+/// [`stencil`] from its setting: on unless `0`.
+fn stencil_from(set: Option<&str>) -> bool {
+    set != Some("0")
 }
 
 /// The program's part in this, by its name in the container.
@@ -789,6 +815,175 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+// The passes that tell interiors apart by the scene's stencil (from
+// ReTerryDavis/ReVIctory cac3d3c7, place_ext and gather_ext). The title's
+// view of the scene's depth is bound at t1 as well as at t0, and read there
+// as uint2: the 32 bits of the depth, and the 8 bits of the stencil beside
+// them, whose bit 3 marks a surface of an interior's. The root signature is
+// the stand-in's with that one table more (its last parameter).
+#ifdef PLACE_EXT
+#define RS_EXT "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1))"
+Texture2D<uint2> stencil_tex : register(t1);
+
+// As `place`, and a cell of an interior surface keeps its place (the square
+// of its distance) as a negative number: the stencil says so at half of its
+// four quarters at least.
+[RootSignature(RS_EXT)]
+[numthreads(8, 4, 1)]
+void place_ext(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= CX || at.y >= CY) return;
+    float2 size = float2(width, height);
+    float2 cell = size / float2(CX, CY);
+    int2 center = clamp(int2((float2(at.xy) + 0.5) * cell), int2(0, 0), int2(size) - 1);
+    float3 p = seen(center, size);
+    bool is_int = false;
+    if (p.z < 900.0) {
+        uint hits = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            float2 off = float2(float(k & 1u), float(k >> 1u)) * 0.5 + 0.25;
+            int2 q = clamp(int2((float2(at.xy) + off) * cell), int2(0, 0), int2(size) - 1);
+            if ((stencil_tex.Load(int3(q, 0)).g & 8u) != 0u) hits += 1u;
+        }
+        is_int = hits >= 2u;
+    }
+    float zz = p.z * p.z;
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, is_int ? -zz : zz);
+}
+#endif
+
+#ifdef INTERIOR
+#define RS_EXT "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1))"
+// Where in `stats`: the scale of what the interior cells held to what they
+// hold now, and what they held (RGB) with 1 in its fourth place once kept
+// (nothing else is kept there: a 256-byte buffer, of which the probe's sums
+// are the first 16).
+#define INT_SCALE_AT 204
+#define INT_MEAN_AT 240
+
+// What the interior cells hold, kept slowly: a room's light stays as the
+// camera turns from its windows, whose cells are few then (as `mean` keeps
+// the light around). Runs after `place_ext`, before `gather_ext`.
+[RootSignature(RS_EXT)]
+[numthreads(1, 1, 1)]
+void interior_mean() {
+    float3 sum = 0;
+    float3 all = 0;
+    uint inner = 0u;
+    for (uint i = 0; i < CELLS; i++) {
+        float4 at = cells[CELLS + 1 + i];
+        all += cells[i].rgb;
+        if (at.w < 0.0 && at.z <= 900.0) {
+            sum += cells[i].rgb;
+            inner += 1u;
+        }
+    }
+    float4 was = asfloat(stats.Load4(INT_MEAN_AT));
+    bool kept = was.a == 1.0 && !(any(isnan(was.rgb)) || any(isinf(was.rgb)));
+    bool room = inner >= 64u;
+    float3 mean = was.rgb;
+    float scale = 1.0;
+    float elapsed = clamp(dt > 0.0 ? dt : 0.016, 0.001, 0.1);
+    if (room) {
+        float3 now = sum / float(inner);
+        float a = max(dot(now, LUMA), 1e-5), b = max(dot(mean, LUMA), 1e-5);
+        // A change by more than sixteen times either way is another room: followed at once.
+        bool anew = !kept || max(a / b, b / a) > 16.0;
+        // Rising fast (a lamp, the sun on a wall), falling slowly.
+        float tau = a > b ? 0.45 : 2.0;
+        mean = lerp(was.rgb, now, anew ? 1.0 : saturate(1.0 - exp(-elapsed / tau)));
+        scale = clamp(max(dot(mean, LUMA), 1e-5) / a, 0.55, 1.45);
+    } else if (kept) {
+        // No room in view: what was kept gives way to the light around, slowly.
+        mean = lerp(was.rgb, min(all / float(CELLS), 0.35), saturate(1.0 - exp(-elapsed / 1.5)));
+    }
+    stats.Store4(INT_MEAN_AT, asuint(float4(mean, room || kept ? 1.0 : 0.0)));
+    stats.Store(INT_SCALE_AT, asuint(scale));
+}
+#endif
+
+#ifdef GATHER_EXT
+#define RS_EXT "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1))"
+#define INT_SCALE_AT 204
+#define INT_MEAN_AT 240
+Texture2D<uint2> stencil_tex : register(t1);
+
+groupshared float3 gs_room;
+groupshared float gs_room_scale;
+
+// As `gather` for a point the stencil does not mark as an interior's. One
+// it does takes its light from the cells of interior surfaces: the sky it
+// sees through windows counts a fiftieth, the ground or walls outside a
+// twelfth of a bounded share and no brighter than a few times the room, and
+// never less than half the room's light as `interior_mean` kept it.
+[RootSignature(RS_EXT)]
+[numthreads(8, 2, 1)]
+void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0u) {
+        // What the interior cells hold, or the light around where nothing is kept.
+        float4 kept = asfloat(stats.Load4(INT_MEAN_AT));
+        float scale = asfloat(stats.Load(INT_SCALE_AT));
+        // (The scale as `interior_mean` keeps it: 0.55 to 1.45; nothing else is kept.)
+        bool room = kept.a == 1.0
+            && scale >= 0.55 && scale <= 1.45
+            && !(any(isnan(kept.rgb)) || any(isinf(kept.rgb)));
+        gs_room = room ? max(kept.rgb, 0.0) : max(cells[CELLS].rgb, 0.0);
+        gs_room_scale = room ? scale : 1.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float2 size = float2(width, height);
+    float2 uv = (float2(at.xy) + 0.5) / float2(PX, PY);
+    int2 pixel = int2(uv * size);
+    float3 p = seen(pixel, size);
+    uint stencil = stencil_tex.Load(int3(clamp(pixel, int2(0, 0), int2(size) - 1), 0)).g;
+    bool room = p.z < 900.0 && (stencil & 8u) != 0u;
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    // What a surface outside may add to a room: three and a half times its light, 0.45 at least.
+    float outside = max(3.5 * dot(gs_room, LUMA), 0.45);
+    for (uint i = 0; i < CELLS; i++) {
+        float4 c = cells[CELLS + 1 + i];
+        float3 L = cells[i].rgb;
+        float3 d = c.xyz - p;
+        float dd = dot(d, d);
+        // (A cell of an interior's keeps its place as a negative number: its share is the same.)
+        float place = abs(c.w);
+        float w = place / (dd + r2);
+        if (room) {
+            if (c.z > 900.0) {
+                w = w * 0.02;
+            } else if (c.w >= 0.0) {
+                w = 0.12 * min(place, 25.0) / (dd + r2);
+                float l = dot(L, LUMA);
+                if (l > outside) L *= outside / max(l, 1e-6);
+                // (Not sky-blue: the room is warm.)
+                float l_luma = dot(L, LUMA);
+                if (L.b > 1.15 * max(L.r, L.g) && l_luma > 1e-5) {
+                    L = lerp(L, float3(1.02, 0.99, 0.94) * l_luma, 0.60);
+                }
+            }
+        }
+        float3 dir = d / sqrt(dd + 0.25 * r2);
+        whole += w;
+        toward += w * dir;
+        light += w * L;
+        red += w * L.r * dir;
+        green += w * L.g * dir;
+        blue += w * L.b * dir;
+    }
+    whole = max(whole, 1e-6);
+    light /= whole;
+    toward /= whole;
+    if (room) {
+        light = max(light * gs_room_scale, 0.50 * gs_room);
+    }
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red / whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -809,10 +1004,26 @@ struct Pass {
     hold: ID3D12PipelineState,
     hold_f: ID3D12PipelineState,
     reflection: Option<ID3D12PipelineState>,
+    /// The resolve's `place` and `gather` that tell interiors apart by the
+    /// scene's stencil, with the interior mean between them; `None` where
+    /// the compiler took one of them not.
+    stencil: Option<Stencil>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
 }
+
+/// The passes that tell interiors apart by the scene's stencil (from
+/// ReTerryDavis/ReVIctory cac3d3c7): under a root signature of their own,
+/// the stand-in's with the scene's depth bound at `t1` as well (read as
+/// `uint2`: its stencil beside it).
+struct Stencil {
+    root: ID3D12RootSignature,
+    place: ID3D12PipelineState,
+    mean: ID3D12PipelineState,
+    gather: ID3D12PipelineState,
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
@@ -829,41 +1040,69 @@ fn make(
         );
     }
     let mut root: Option<ID3D12RootSignature> = None;
-    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(
-            &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n{SOURCE}"),
-            entry,
-            s!("cs_5_1"),
-        )?;
-        // SAFETY: the root signature is inside the shader; plain creations.
-        unsafe {
-            if root.is_none() {
-                root = Some(device.CreateRootSignature(0, &code)?);
+    let mut stencil_root: Option<ID3D12RootSignature> = None;
+    // (Its third argument says a pass is one of the stencil-aware ones,
+    // under a root signature of their own.)
+    let mut pipeline =
+        |part: &str, entry, stencil: bool| -> windows::core::Result<ID3D12PipelineState> {
+            let code = crate::host::compile(
+                &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n{SOURCE}"),
+                entry,
+                s!("cs_5_1"),
+            )?;
+            // SAFETY: the root signature is inside the shader; plain creations.
+            unsafe {
+                let signature = if stencil {
+                    &mut stencil_root
+                } else {
+                    &mut root
+                };
+                if signature.is_none() {
+                    *signature = Some(device.CreateRootSignature(0, &code)?);
+                }
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(signature),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                };
+                device.CreateComputePipelineState(&desc)
             }
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: code.as_ptr().cast(),
-                    BytecodeLength: code.len(),
-                },
-                ..Default::default()
-            };
-            device.CreateComputePipelineState(&desc)
-        }
-    };
-    let keep = pipeline("KEEP", s!("keep"))?;
-    let mean = pipeline("KEEP", s!("mean"))?;
-    let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
-    let hold = pipeline("HOLD", s!("hold"))?;
-    let hold_f = pipeline("HOLDF", s!("hold_f"))?;
+        };
+    let keep = pipeline("KEEP", s!("keep"), false)?;
+    let mean = pipeline("KEEP", s!("mean"), false)?;
+    let place = pipeline("PLACE", s!("place"), false)?;
+    let gather = pipeline("GATHER", s!("gather"), false)?;
+    let raise = pipeline("RAISE", s!("raise"), false)?;
+    let air = pipeline("AIR", s!("clear_air"), false)?;
+    let hold = pipeline("HOLD", s!("hold"), false)?;
+    let hold_f = pipeline("HOLDF", s!("hold_f"), false)?;
     let reflection = specular().and_then(|_| {
-        pipeline("REFLECT", s!("reflect_light"))
+        pipeline("REFLECT", s!("reflect_light"), false)
             .inspect_err(|e| tracing::warn!(error = %e, "no ambient reflection pass"))
             .ok()
     });
+    let stencil = (
+        pipeline("PLACE_EXT", s!("place_ext"), true),
+        pipeline("INTERIOR", s!("interior_mean"), true),
+        pipeline("GATHER_EXT", s!("gather_ext"), true),
+    );
+    // None of them where the compiler takes one not: the stand-in goes on
+    // with the passes that do not tell interiors apart.
+    let stencil = match stencil {
+        (Ok(place), Ok(mean), Ok(gather)) => stencil_root.take().map(|root| Stencil {
+            root,
+            place,
+            mean,
+            gather,
+        }),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            tracing::warn!(error = %e, "no stencil-aware place and gather for the stand-in");
+            None
+        }
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -876,6 +1115,7 @@ fn make(
         hold,
         hold_f,
         reflection,
+        stencil,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -925,6 +1165,66 @@ pub(crate) struct Views {
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
     pub(crate) depth_size: [u32; 2],
+}
+
+/// One pass of the stand-in, as [`after`] records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// `keep`: the light the visible surfaces send out, in cells.
+    Keep,
+    /// `mean`: the slow mean of the light around.
+    Mean,
+    /// `place` (`place_ext`, by the stencil).
+    Place,
+    /// `interior_mean`: what the interior cells hold, kept slowly (by the
+    /// stencil only).
+    Interior,
+    /// `gather` (`gather_ext`, by the stencil).
+    Gather,
+    /// `clear_air`.
+    Air,
+    /// The pass on the light of the surface itself (`raise`, `hold`,
+    /// `hold_f` or `reflect_light`).
+    Surface,
+}
+
+/// Whether the step is one of the stencil-aware ones ([`Stencil`]): `place`,
+/// `interior_mean` and `gather`.
+fn by_stencil(step: Step) -> bool {
+    matches!(step, Step::Place | Step::Interior | Step::Gather)
+}
+
+/// What [`after`] records after a title program: its passes in order, and
+/// whether `place` and `gather` among them are the stencil-aware ones (with
+/// `interior_mean` between them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Passes {
+    steps: &'static [Step],
+    stencil: bool,
+}
+
+/// The passes after a program of that `role`. `estimate`: the stand-in is
+/// the estimate, not the constant (which has nothing to raise). `stencil`:
+/// the stencil-aware passes are made ([`Stencil`]) and on ([`stencil`]).
+/// The resolve alone has them: only its depth is the scene's own, with the
+/// stencil beside it (the reflection's is a view made of the camera depth,
+/// without it). `None`: a role the stand-in has nothing for.
+fn passes_for(role: Role, estimate: bool, stencil: bool) -> Option<Passes> {
+    const PLAIN: [Step; 3] = [Step::Place, Step::Gather, Step::Surface];
+    const BY_STENCIL: [Step; 4] = [Step::Place, Step::Interior, Step::Gather, Step::Surface];
+    let (steps, stencil): (&'static [Step], bool) = match role {
+        Role::Radiance => (&[Step::Keep, Step::Mean], false),
+        Role::Miss => (&PLAIN, false),
+        Role::Air | Role::Alpha => (&[Step::Air], false),
+        Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => (&[Step::Surface], false),
+        Role::Resolve => match (estimate, stencil) {
+            (false, _) => (&[Step::Surface], false),
+            (true, false) => (&PLAIN, false),
+            (true, true) => (&BY_STENCIL, true),
+        },
+        Role::ScreenHits => return None,
+    };
+    Some(Passes { steps, stencil })
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1012,64 +1312,80 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[16] = filter().to_bits();
     let l = &list.list;
+    // The stencil-aware passes where the stand-in has them and they are on.
+    let stencil = pass.stencil.as_ref().filter(|_| stencil());
+    let Some(passes) = passes_for(role, constant == 0.0, stencil.is_some()) else {
+        unreachable!("a role the stand-in has no passes for")
+    };
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
         uav_barrier(l);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
-        l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
-            l.SetPipelineState(pso);
-            l.Dispatch(x, y, z);
-            uav_barrier(l);
+        // The stand-in's root arguments, on `root`: a stencil-aware pass's
+        // root signature has the scene's depth at `t1` besides, for the
+        // stencil beside it.
+        let bind = |root: &ID3D12RootSignature, stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>| {
+            l.SetComputeRootSignature(root);
+            l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, views.depth);
+            l.SetComputeRootDescriptorTable(2, views.image);
+            l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+            if let Some(stencil) = stencil {
+                l.SetComputeRootDescriptorTable(6, stencil);
+            }
         };
-        match role {
-            Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
-                KEPT.store(true, Ordering::Relaxed);
-            }
-            Role::Miss => {
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                run(
+        // The passes whose root signature the list has: the stand-in's own
+        // (`None`), or the stencil-aware ones'.
+        let mut bound: Option<&Stencil> = None;
+        bind(&pass.root, None);
+        for step in passes.steps {
+            let stencil = stencil.filter(|_| passes.stencil && by_stencil(*step));
+            let (pso, groups): (&ID3D12PipelineState, [u32; 3]) = match step {
+                Step::Keep => (&pass.keep, [8, 9, 1]),
+                Step::Mean => (&pass.mean, [1, 1, 1]),
+                Step::Air => (
+                    &pass.air,
+                    [
+                        views.size[0].div_ceil(8),
+                        views.size[1].div_ceil(8),
+                        views.slices.div_ceil(2),
+                    ],
+                ),
+                Step::Surface => (
                     surface,
-                    views.size[0].div_ceil(8),
-                    views.size[1].div_ceil(8),
-                    1,
-                );
-            }
-            Role::ScreenHits => unreachable!(),
-            Role::Air | Role::Alpha => run(
-                &pass.air,
-                views.size[0].div_ceil(8),
-                views.size[1].div_ceil(8),
-                views.slices.div_ceil(2),
-            ),
-            Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => run(
-                surface,
-                views.size[0].div_ceil(8),
-                views.size[1].div_ceil(8),
-                1,
-            ),
-            Role::Resolve => {
-                if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    [views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1],
+                ),
+                Step::Place => match stencil {
+                    Some(stencil) => (&stencil.place, [8, 9, 1]),
+                    None => (&pass.place, [8, 9, 1]),
+                },
+                Step::Gather => match stencil {
+                    Some(stencil) => (&stencil.gather, [20, 45, 1]),
+                    None => (&pass.gather, [20, 45, 1]),
+                },
+                // (`passes_for` gives it only where the stencil-aware passes are.)
+                Step::Interior => match stencil {
+                    Some(stencil) => (&stencil.mean, [1, 1, 1]),
+                    None => continue,
+                },
+            };
+            // (By where they are: the same passes from step to step.)
+            if stencil.map(std::ptr::from_ref) != bound.map(std::ptr::from_ref) {
+                match stencil {
+                    Some(stencil) => bind(&stencil.root, Some(views.depth)),
+                    None => bind(&pass.root, None),
                 }
-                run(
-                    surface,
-                    views.size[0].div_ceil(8),
-                    views.size[1].div_ceil(8),
-                    1,
-                );
+                bound = stencil;
             }
+            l.SetPipelineState(pso);
+            l.Dispatch(groups[0], groups[1], groups[2]);
+            uav_barrier(l);
+        }
+        if role == Role::Radiance {
+            KEPT.store(true, Ordering::Relaxed);
         }
     }
     true
@@ -1180,5 +1496,168 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn stencil_setting() {
+        assert!(stencil_from(None));
+        assert!(stencil_from(Some("")));
+        assert!(stencil_from(Some("1")));
+        assert!(stencil_from(Some("off")));
+        assert!(!stencil_from(Some("0")));
+    }
+
+    /// The stencil-aware passes are the resolve's alone, and there only for
+    /// the estimate; every other program's passes are as they were.
+    #[test]
+    fn the_passes_of_each_program() {
+        let kept = Passes {
+            steps: &[Step::Keep, Step::Mean],
+            stencil: false,
+        };
+        let air = Passes {
+            steps: &[Step::Air],
+            stencil: false,
+        };
+        let surface = Passes {
+            steps: &[Step::Surface],
+            stencil: false,
+        };
+        let plain = Passes {
+            steps: &[Step::Place, Step::Gather, Step::Surface],
+            stencil: false,
+        };
+        let by_the_stencil = Passes {
+            steps: &[Step::Place, Step::Interior, Step::Gather, Step::Surface],
+            stencil: true,
+        };
+        for stencil in [false, true] {
+            assert_eq!(
+                passes_for(Role::Radiance, true, stencil),
+                Some(kept.clone())
+            );
+            // (The reflection's depth is a view made of the camera depth: no stencil in it.)
+            assert_eq!(passes_for(Role::Miss, true, stencil), Some(plain.clone()));
+            for role in [Role::Air, Role::Alpha] {
+                assert_eq!(passes_for(role, true, stencil), Some(air.clone()));
+            }
+            for role in [Role::Reflected, Role::ReflectedAlpha, Role::ReflectedIn] {
+                assert_eq!(passes_for(role, true, stencil), Some(surface.clone()));
+            }
+            // The constant has nothing to raise.
+            assert_eq!(
+                passes_for(Role::Resolve, false, stencil),
+                Some(surface.clone())
+            );
+            assert_eq!(passes_for(Role::ScreenHits, true, stencil), None);
+        }
+        assert_eq!(passes_for(Role::Resolve, true, false), Some(plain.clone()));
+        assert_eq!(passes_for(Role::Resolve, true, true), Some(by_the_stencil));
+        // By the stencil: the resolve's estimate alone, when they are there;
+        // then with the interior mean, and never without it.
+        for role in [
+            Role::Resolve,
+            Role::Radiance,
+            Role::Miss,
+            Role::Air,
+            Role::Alpha,
+            Role::Reflected,
+            Role::ReflectedAlpha,
+            Role::ReflectedIn,
+        ] {
+            for estimate in [false, true] {
+                for stencil in [false, true] {
+                    let passes = passes_for(role, estimate, stencil).expect("a role with passes");
+                    assert_eq!(
+                        passes.stencil,
+                        role == Role::Resolve && estimate && stencil,
+                        "{role:?} {estimate} {stencil}"
+                    );
+                    assert_eq!(
+                        passes.steps.contains(&Step::Interior),
+                        passes.stencil,
+                        "{role:?} {estimate} {stencil}: {:?}",
+                        passes.steps
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every entry stands in the block of its own part, so that the others
+    /// compile without it. The stencil-aware ones read the stencil through
+    /// `t1`, under the stand-in's root signature with that one table more;
+    /// the passes as they were say nothing of either.
+    #[test]
+    fn the_stencil_aware_entries_stand_apart() {
+        let block = |part: &str| {
+            let (_, rest) = SOURCE
+                .split_once(&format!("#ifdef {part}\n"))
+                .unwrap_or_else(|| panic!("no block of {part}"));
+            rest.split("#endif").next().unwrap()
+        };
+        let signature = ["RS", "RS_EXT"];
+        for (part, entry, theirs) in [
+            ("KEEP", "keep", false),
+            ("KEEP", "mean", false),
+            ("PLACE", "place", false),
+            ("GATHER", "gather", false),
+            ("RAISE", "raise", false),
+            ("AIR", "clear_air", false),
+            ("HOLD", "hold", false),
+            ("HOLDF", "hold_f", false),
+            ("REFLECT", "reflect_light", false),
+            ("PLACE_EXT", "place_ext", true),
+            ("INTERIOR", "interior_mean", true),
+            ("GATHER_EXT", "gather_ext", true),
+        ] {
+            let block = block(part);
+            assert!(block.contains(&format!("void {entry}(")), "{part}: {entry}");
+            assert!(
+                block.contains(&format!(
+                    "[RootSignature({})]",
+                    signature[usize::from(theirs)]
+                )),
+                "{part}: {entry}'s root signature"
+            );
+        }
+        // The stencil through `t1`, its bit 3, and by those two entries only.
+        for part in ["PLACE_EXT", "GATHER_EXT"] {
+            let block = block(part);
+            assert!(block.contains("Texture2D<uint2> stencil_tex : register(t1);"));
+            assert!(block.contains("& 8u"));
+        }
+        let (as_it_was, _) = SOURCE.split_once("#ifdef PLACE_EXT").unwrap();
+        assert!(!as_it_was.contains("stencil_tex"));
+        assert!(!as_it_was.contains("RS_EXT"));
+        assert_eq!(SOURCE.matches("register(t1)").count(), 2);
+        // Their root signature: the stand-in's, with the one table more, last.
+        let main = SOURCE
+            .split_once("#define RS \"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let define = "#define RS_EXT \"";
+        let exts: Vec<&str> = SOURCE
+            .match_indices(define)
+            .map(|(at, _)| SOURCE[at + define.len()..].split('"').next().unwrap())
+            .collect();
+        assert_eq!(exts, vec![format!("{main}, DescriptorTable(SRV(t1))"); 3]);
+    }
+
+    /// The stencil-aware passes too compile with the system's compiler
+    /// (their absence from the stand-in is said in the log, not here).
+    #[test]
+    fn the_stencil_passes_build() {
+        let Some(host) = host() else {
+            return;
+        };
+        let made = make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        assert!(
+            made.stencil.is_some(),
+            "the stencil-aware passes: the compiler's words are in the log"
+        );
     }
 }
