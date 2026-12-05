@@ -376,6 +376,15 @@ VICTORY_HAPTICS_GAIN_DB=8
 # label: Mute sound
 MUTE=
 
+# Decode Opus audio packets on dedicated worker threads (0: synchronous).
+# label: Async Opus audio
+VICTORY_APU_ASYNC=1
+
+# Number of Opus audio decoder worker threads (1 to 16).
+# choices: 1|2|4|8|16
+# label: Opus decoder threads
+VICTORY_APU_THREADS=4
+
 # Skip the title's one-time movies; all: the looping menu backgrounds too.
 # choices: 1|all
 # label: Skip movies
