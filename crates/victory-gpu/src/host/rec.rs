@@ -1,4 +1,5 @@
-//! A host list's D3D12 list, with barrier calls joined.
+//! A host list's D3D12 list, with barrier calls joined
+//! (`VICTORY_JOIN_BARRIERS=1`; off by default).
 //!
 //! The state changes the host asks for (`crate::list::ensure_state`, the
 //! aliasing before a texture's first upload) and the title's own barriers
@@ -15,10 +16,18 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::waits::BarrierBatch;
+
+/// Whether barriers are held (`VICTORY_JOIN_BARRIERS=1`; off unless set).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_JOIN_BARRIERS"))
+}
+
 /// Barriers held. Their resources are borrowed: the list's states hold the
 /// textures (`HostList::transition`), and the title's barriers name what
 /// the title keeps alive until the list has run.
-struct Held(Vec<D3D12_RESOURCE_BARRIER>);
+struct Held(BarrierBatch<D3D12_RESOURCE_BARRIER>);
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
@@ -41,7 +50,7 @@ impl Rec {
             list,
             precise: std::sync::OnceLock::new(),
             any: AtomicBool::new(false),
-            held: Mutex::new(Held(Vec::new())),
+            held: Mutex::new(Held(BarrierBatch::default())),
         }
     }
 
@@ -71,30 +80,68 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
-        // (What was held while it was on goes first.)
-        if self.any.load(Relaxed) {
-            self.flush();
+        if !on() {
+            // (What was held while it was on goes first.)
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            // SAFETY: the caller's.
+            unsafe { self.list.ResourceBarrier(barriers) };
+            return;
         }
-        // SAFETY: the caller's.
-        unsafe { self.list.ResourceBarrier(barriers) };
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
-        // SAFETY: a plain copy of the descriptions; nothing is released
-        // through them (their pointers are borrowed, `ManuallyDrop`).
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        // A resource whose state changes again (or has a resource-scoped UAV
+        // or aliasing barrier alongside a transition): flush what is held first
+        // so no single `ResourceBarrier` call holds conflicting ops on one
+        // resource.
+        held.0.push_or_flush(
+            barriers,
+            named,
+            |b| {
+                // SAFETY: a plain copy of the descriptions; nothing is released
+                // through them (their pointers are borrowed, `ManuallyDrop`).
+                unsafe { std::ptr::read(b) }
+            },
+            |pending| {
+                // SAFETY: as in `flush`.
+                unsafe { self.list.ResourceBarrier(pending) };
+                STATS[1].fetch_add(1, Relaxed);
+            },
+        );
+        STATS[0].fetch_add(1, Relaxed);
+        self.any.store(true, Relaxed);
     }
 
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
-        if held.0.is_empty() {
-            return;
+        held.0.flush(|pending| {
+            // SAFETY: the barriers were asked for on this open list, in order;
+            // their resources are alive (`Held`).
+            unsafe { self.list.ResourceBarrier(pending) };
+            STATS[1].fetch_add(1, Relaxed);
+        });
+    }
+}
+
+/// The resources a transition, aliasing (both before and after endpoints), or
+/// resource-scoped UAV barrier names (as raw interface pointers).
+fn named(b: &D3D12_RESOURCE_BARRIER) -> [Option<usize>; 2] {
+    let raw = |p: Option<&ID3D12Resource>| p.map(|r| windows::core::Interface::as_raw(r) as usize);
+    // SAFETY: the union's member is the one `Type` says; pointer reads only.
+    unsafe {
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                [raw(b.Anonymous.Transition.pResource.as_ref()), None]
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => [
+                raw(b.Anonymous.Aliasing.pResourceBefore.as_ref()),
+                raw(b.Anonymous.Aliasing.pResourceAfter.as_ref()),
+            ],
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => [raw(b.Anonymous.UAV.pResource.as_ref()), None],
+            _ => [None, None],
         }
-        // SAFETY: the barriers were asked for on this open list, in order;
-        // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.0) };
-        held.0.clear();
-        STATS[1].fetch_add(1, Relaxed);
     }
 }
 
@@ -114,6 +161,8 @@ impl std::ops::Deref for Rec {
 pub(crate) fn line(frames: f64) {
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
-        tracing::info!("barrier calls per frame: {asked:.0} asked for, {made:.0} made of them");
+        tracing::info!(
+            "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
+        );
     }
 }

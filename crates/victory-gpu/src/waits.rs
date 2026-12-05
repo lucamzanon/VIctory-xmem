@@ -283,3 +283,179 @@ pub(crate) fn line(frames: f64) {
         top.join("; ")
     );
 }
+
+/// Fast pointer-identity hash for [`BarrierNames`] spillover sets.
+#[derive(Default)]
+struct BarrierAddressHash(u64);
+
+impl std::hash::Hasher for BarrierAddressHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_usize(usize::from(b));
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+/// Hybrid small-inline / hash-set index of resource addresses currently held
+/// by `host::rec::Rec` for barrier coalescing (`VICTORY_JOIN_BARRIERS=1`).
+///
+/// Up to 8 unique resources stay inline in `small` with zero heap allocation;
+/// larger coalesced batches spill into `large` for O(1) conflict checks.
+#[derive(Default)]
+pub(crate) struct BarrierNames {
+    small: [usize; 8],
+    len: usize,
+    large: std::collections::HashSet<usize, std::hash::BuildHasherDefault<BarrierAddressHash>>,
+}
+
+impl BarrierNames {
+    pub(crate) fn contains(&self, key: usize) -> bool {
+        if self.large.is_empty() {
+            self.small[..self.len].contains(&key)
+        } else {
+            self.large.contains(&key)
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: usize) {
+        if !self.large.is_empty() {
+            self.large.insert(key);
+            return;
+        }
+        if self.small[..self.len].contains(&key) {
+            return;
+        }
+        if self.len < self.small.len() {
+            self.small[self.len] = key;
+            self.len += 1;
+        } else {
+            self.large.reserve(16);
+            for &existing in &self.small {
+                self.large.insert(existing);
+            }
+            self.large.insert(key);
+            self.len = 0;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        if !self.large.is_empty() {
+            self.large.clear();
+        }
+    }
+}
+
+/// Coalesces disjoint barriers and flushes the held batch before any incoming
+/// barrier that names a resource already referenced in the held batch.
+pub(crate) struct BarrierBatch<T> {
+    items: Vec<T>,
+    names: BarrierNames,
+}
+
+impl<T> Default for BarrierBatch<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            names: BarrierNames::default(),
+        }
+    }
+}
+
+impl<T> BarrierBatch<T> {
+    pub(crate) fn push_or_flush(
+        &mut self,
+        incoming: &[T],
+        keys_of: impl Fn(&T) -> [Option<usize>; 2],
+        clone_item: impl Fn(&T) -> T,
+        mut emit: impl FnMut(&[T]),
+    ) {
+        let conflicts = !self.items.is_empty()
+            && incoming.iter().any(|b| {
+                keys_of(b)
+                    .into_iter()
+                    .flatten()
+                    .any(|key| self.names.contains(key))
+            });
+        if conflicts {
+            emit(&self.items);
+            self.items.clear();
+            self.names.clear();
+        }
+        for b in incoming {
+            for key in keys_of(b).into_iter().flatten() {
+                self.names.insert(key);
+            }
+            self.items.push(clone_item(b));
+        }
+    }
+
+    pub(crate) fn flush(&mut self, mut emit: impl FnMut(&[T])) {
+        if self.items.is_empty() {
+            return;
+        }
+        emit(&self.items);
+        self.items.clear();
+        self.names.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BarrierBatch;
+
+    #[test]
+    fn barrier_batch_coalesces_inline_spillover_and_flushes_on_conflict() {
+        fn push(
+            batch: &mut BarrierBatch<([Option<usize>; 2], u32)>,
+            flushes: &mut Vec<Vec<u32>>,
+            items: &[([Option<usize>; 2], u32)],
+        ) {
+            batch.push_or_flush(
+                items,
+                |(keys, _)| *keys,
+                |x| *x,
+                |pending| flushes.push(pending.iter().map(|(_, id)| *id).collect()),
+            );
+        }
+
+        let mut batch: BarrierBatch<([Option<usize>; 2], u32)> = BarrierBatch::default();
+        let mut flushes: Vec<Vec<u32>> = Vec::new();
+
+        // 1. 10 distinct resources spill cleanly from inline[8] into the
+        //    spillover HashSet without triggering a premature flush.
+        for i in 1usize..=10 {
+            push(&mut batch, &mut flushes, &[([Some(i * 0x100), None], i as u32)]);
+        }
+        // Unnamed global UAV barrier ([None, None]) coalesces into the batch.
+        push(&mut batch, &mut flushes, &[([None, None], 11)]);
+        assert!(flushes.is_empty());
+
+        // 2. Aliasing barrier naming a held resource solely in `pResourceBefore`
+        //    (slot 0) flushes the held batch first to preserve ordering.
+        push(&mut batch, &mut flushes, &[([Some(0x500), Some(0xB00)], 12)]);
+        assert_eq!(flushes, vec![vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]]);
+
+        // 3. Subsequent distinct resource stays coalesced; then an aliasing
+        //    barrier naming `0xB00` in `pResourceAfter` (slot 1) flushes first.
+        push(&mut batch, &mut flushes, &[([Some(0xC00), None], 13)]);
+        assert_eq!(flushes.len(), 1);
+        push(&mut batch, &mut flushes, &[([Some(0xD00), Some(0xB00)], 14)]);
+        assert_eq!(flushes.len(), 2);
+        assert_eq!(flushes[1], vec![12, 13]);
+
+        // 4. Explicit flush drains remaining items cleanly.
+        batch.flush(|pending| flushes.push(pending.iter().map(|(_, id)| *id).collect()));
+        assert_eq!(flushes.len(), 3);
+        assert_eq!(flushes[2], vec![14]);
+        batch.flush(|pending| flushes.push(pending.iter().map(|(_, id)| *id).collect()));
+        assert_eq!(flushes.len(), 3);
+    }
+}
