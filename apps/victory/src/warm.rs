@@ -67,7 +67,7 @@ pub fn run(
     let refused_file = dir.join("warm-refused.txt");
     let (keys, revised) = known::warm_catalog(&dir);
     if limit.is_none() && !keys.is_empty() {
-        known::repair_shaders(&dir)?;
+        known::repair_shaders(&dir, jobs)?;
     }
     let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
     let stamp = |n: usize| {
